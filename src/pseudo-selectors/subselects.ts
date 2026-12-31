@@ -39,6 +39,7 @@ const is: Subselect = (next, token, options, context, compileToken) => {
         xmlMode: !!options.xmlMode,
         adapter: options.adapter,
         equals: options.equals,
+        cacheResults: options.cacheResults,
     };
 
     const func = compileToken(token, opts, context);
@@ -62,6 +63,7 @@ export const subselects: Record<string, Subselect> = {
             xmlMode: !!options.xmlMode,
             adapter: options.adapter,
             equals: options.equals,
+            cacheResults: options.cacheResults,
         };
 
         const func = compileToken(token, opts, context);
@@ -85,6 +87,7 @@ export const subselects: Record<string, Subselect> = {
             xmlMode: !!options.xmlMode,
             adapter,
             equals: options.equals,
+            cacheResults: options.cacheResults,
         };
 
         // @ts-expect-error Uses an array as a pointer to the current element (side effects)

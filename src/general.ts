@@ -12,12 +12,20 @@ import { SelectorType } from "css-what";
  * All available rules
  */
 
+/**
+ * @param hasExpensiveSubselector Whether the selector so far contains an expensive subselector.
+ * @param hasTraversal Whether the selector so far contains a traversal.
+ * @param isContextDependent Whether the selector may read the query context.
+ */
 export function compileGeneralSelector<Node, ElementNode extends Node>(
     next: CompiledQuery<ElementNode>,
     selector: InternalSelector,
     options: InternalOptions<Node, ElementNode>,
     context: Node[] | undefined,
-    compileToken: CompileToken<Node, ElementNode>
+    compileToken: CompileToken<Node, ElementNode>,
+    hasExpensiveSubselector = false,
+    hasTraversal = false,
+    isContextDependent = false
 ): CompiledQuery<ElementNode> {
     const { adapter, equals } = options;
 
@@ -132,15 +140,84 @@ export function compileGeneralSelector<Node, ElementNode extends Node>(
             };
         }
         case SelectorType.Sibling: {
-            return function sibling(elem: ElementNode): boolean {
+            /*
+             * Chained sibling combinators (eg. `a ~ b ~ c`) would test the
+             * same siblings again for every element. Once the selector
+             * contains a traversal or an expensive subselector, cache the
+             * result of `next` for every sibling.
+             *
+             * Cached results are only valid while the query context stays the
+             * same. When the selector may read the context (through `:scope`,
+             * also the one `:has()` adds, or an alias), start over whenever
+             * the context changes, and skip the cache for larger contexts.
+             */
+            if (
+                !(hasExpensiveSubselector || hasTraversal) ||
+                (isContextDependent && (!context || context.length > 1)) ||
+                options.cacheResults === false ||
+                typeof WeakMap === "undefined"
+            ) {
+                return function sibling(elem: ElementNode): boolean {
+                    const siblings = adapter.getSiblings(elem);
+
+                    for (let i = 0; i < siblings.length; i++) {
+                        const currentSibling = siblings[i];
+                        if (equals(elem, currentSibling)) break;
+                        if (
+                            adapter.isTag(currentSibling) &&
+                            next(currentSibling)
+                        ) {
+                            return true;
+                        }
+                    }
+
+                    return false;
+                };
+            }
+
+            let contextSnapshot =
+                isContextDependent && context ? context.slice() : null;
+            let siblingMatchCache = new WeakMap<object, boolean>();
+
+            return function cachedSibling(elem: ElementNode): boolean {
+                if (contextSnapshot && context) {
+                    let hasContextChanged =
+                        contextSnapshot.length !== context.length;
+
+                    for (
+                        let i = 0;
+                        !hasContextChanged && i < context.length;
+                        i++
+                    ) {
+                        hasContextChanged = contextSnapshot[i] !== context[i];
+                    }
+
+                    if (hasContextChanged) {
+                        contextSnapshot = context.slice();
+                        siblingMatchCache = new WeakMap<object, boolean>();
+                    }
+                }
+
                 const siblings = adapter.getSiblings(elem);
 
                 for (let i = 0; i < siblings.length; i++) {
                     const currentSibling = siblings[i];
                     if (equals(elem, currentSibling)) break;
-                    if (adapter.isTag(currentSibling) && next(currentSibling)) {
-                        return true;
+                    if (!adapter.isTag(currentSibling)) continue;
+
+                    const node: unknown = currentSibling;
+                    if (typeof node !== "object" || node === null) {
+                        // Adapters may use primitives as nodes, which can't be cached.
+                        if (next(currentSibling)) return true;
+                        continue;
                     }
+
+                    let matches = siblingMatchCache.get(node);
+                    if (matches === undefined) {
+                        matches = next(currentSibling);
+                        siblingMatchCache.set(node, matches);
+                    }
+                    if (matches) return true;
                 }
 
                 return false;

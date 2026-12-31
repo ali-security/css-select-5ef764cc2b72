@@ -3,8 +3,9 @@ import { parseDOM, parseDocument } from "htmlparser2";
 import { trueFunc, falseFunc } from "boolbase";
 import * as DomUtils from "domutils";
 import type { Node, Element } from "domhandler";
-import { SelectorType, AttributeAction } from "css-what";
+import { SelectorType, AttributeAction, parse } from "css-what";
 import { Adapter } from "../src/types";
+import { canReadContext } from "../src/compile";
 
 const [dom] = parseDOM("<div id=foo><p>foo</p></div>") as Element[];
 const [xmlDom] = parseDOM("<DiV id=foo><P>foo</P></DiV>", {
@@ -290,6 +291,340 @@ describe("API", () => {
             ).toHaveLength(50);
         });
 
+        it("should not revisit siblings for chained general sibling combinators", () => {
+            const dom = parseDocument("<div></div>".repeat(100))
+                .children as Element[];
+            let nameCallCount = 0;
+            const adapter: Adapter<Node, Element> = {
+                ...DomUtils,
+                getName(node) {
+                    nameCallCount++;
+                    return DomUtils.getName(node);
+                },
+            };
+
+            expect(
+                CSSselect.selectAll("article ~ div ~ div", dom, { adapter })
+            ).toHaveLength(0);
+            expect(nameCallCount).toBeLessThan(15_000);
+        });
+
+        /**
+         * Selects without a match and counts how often tag names are read.
+         *
+         * @param selector Selector to select.
+         * @param elements Elements to select from.
+         * @returns The number of tag name reads.
+         */
+        function countNameReads(
+            selector: string,
+            elements: Node | Node[]
+        ): number {
+            let nameCallCount = 0;
+            const adapter: Adapter<Node, Element> = {
+                ...DomUtils,
+                getName(node) {
+                    nameCallCount++;
+                    return DomUtils.getName(node);
+                },
+            };
+
+            expect(
+                CSSselect.selectAll(selector, elements, { adapter })
+            ).toHaveLength(0);
+            return nameCallCount;
+        }
+
+        it("should not revisit siblings after an expensive subselector", () => {
+            const dom = parseDocument("<div></div>".repeat(100))
+                .children as Element[];
+
+            expect(
+                countNameReads(":is(article ~ div) ~ div", dom)
+            ).toBeLessThan(15_000);
+        });
+
+        it("should not revisit siblings for chained general sibling combinators in `:has()`", () => {
+            const dom = parseDocument(
+                `<section>${"<div></div>".repeat(100)}</section>`
+            );
+
+            expect(
+                countNameReads("section:has(article ~ div ~ div)", dom)
+            ).toBeLessThan(15_000);
+        });
+
+        it("should not revisit siblings for chained general sibling combinators below a nested context", () => {
+            const [main] = parseDocument(
+                `<main><section>${"<div></div>".repeat(100)}</section></main>`
+            ).children as Element[];
+
+            expect(
+                countNameReads("article ~ div ~ div", main.children[0])
+            ).toBeLessThan(15_000);
+        });
+
+        it("should match chained sibling combinators with and without caching", () => {
+            const dom = parseDocument(
+                "<section><a></a><b></b><p></p><b></b><c></c><p></p><c></c></section>" +
+                    "<section><b></b><a></a><c></c><p></p><c></c></section>"
+            );
+
+            for (const selector of [
+                "a ~ b ~ c",
+                "a ~ p ~ c",
+                "b ~ p ~ c ~ p",
+                ":is(a ~ b) ~ c",
+                ":not(a ~ b) ~ c",
+                "section:has(a ~ b ~ c) > p ~ c",
+                "p:has(~ b ~ c)",
+            ]) {
+                expect(CSSselect.selectAll(selector, dom)).toStrictEqual(
+                    CSSselect.selectAll(selector, dom, { cacheResults: false })
+                );
+            }
+            expect(CSSselect.selectAll("a ~ b ~ c", dom)).toHaveLength(2);
+        });
+
+        it("should not reuse sibling results across anchors for aliased `:scope`", () => {
+            const dom = parseDocument(
+                '<div id="a"></div><b></b><c></c><div id="d"></div><c></c>'
+            );
+
+            CSSselect.aliases.anchor = ":scope";
+            try {
+                expect(
+                    CSSselect.selectAll<Node, Element>(
+                        "div:has(~ :is(:anchor ~ b ~ c))",
+                        dom
+                    ).map((element) => element.attribs.id)
+                ).toStrictEqual(["a"]);
+            } finally {
+                delete CSSselect.aliases.anchor;
+            }
+        });
+
+        it("should support chained sibling combinators on primitive nodes", () => {
+            const names = ["a", "b", "c"];
+            const nodes = [0, 1, 2];
+            const adapter: Adapter<number, number> = {
+                isTag: (_node): _node is number => true,
+                existsOne: (test, elems) => elems.some(test),
+                getName: (node) => names[node],
+                getChildren: () => [],
+                getParent: () => null,
+                getSiblings: () => nodes,
+                getAttributeValue: (node, name) =>
+                    name === "id" ? names[node] : undefined,
+                hasAttrib: () => false,
+                getText: () => "",
+                removeSubsets: (list) => list,
+                findAll: (test, elems) => elems.filter(test),
+                findOne: (test, elems) => {
+                    const found = elems.filter(test);
+                    return found.length > 0 ? found[0] : null;
+                },
+            };
+
+            expect(
+                CSSselect.selectAll("a ~ b ~ c", nodes, { adapter })
+            ).toStrictEqual([2]);
+        });
+
+        it("should support chained sibling combinators below a primitive root", () => {
+            const elements = [{ name: "a" }, { name: "b" }, { name: "c" }];
+            type Item = typeof elements[number];
+            function isItem(node: Item | "root"): node is Item {
+                return typeof node === "object";
+            }
+            function findAll(
+                test: (node: Item) => boolean,
+                nodes: (Item | "root")[]
+            ): Item[] {
+                return nodes.filter(isItem).filter((node) => test(node));
+            }
+            const adapter: Adapter<Item | "root", Item> = {
+                isTag: isItem,
+                existsOne: (test, elems) => findAll(test, elems).length > 0,
+                getName: (node) => node.name,
+                getChildren: (node) => (node === "root" ? elements : []),
+                getParent: () => null,
+                getSiblings: () => elements,
+                getAttributeValue: (node, name) =>
+                    name === "id" ? node.name : undefined,
+                hasAttrib: () => false,
+                getText: () => "",
+                removeSubsets: (list) => list,
+                findAll,
+                findOne: (test, elems) => {
+                    const found = findAll(test, elems);
+                    return found.length > 0 ? found[0] : null;
+                },
+            };
+
+            expect(
+                CSSselect.selectAll("a ~ b ~ c", "root", { adapter })
+            ).toStrictEqual([elements[2]]);
+        });
+
+        it("should not reuse sibling results across primitive `:has()` anchors", () => {
+            type Item = number | { name: string; parent: number };
+            const inner = [
+                { name: "p", parent: 2 },
+                { name: "b", parent: 2 },
+                { name: "c", parent: 2 },
+            ];
+            const outer: Item[] = [2, { name: "b", parent: 1 }];
+            function children(node: Item | "root"): Item[] {
+                return node === "root"
+                    ? [1]
+                    : node === 1
+                    ? outer
+                    : node === 2
+                    ? inner
+                    : [];
+            }
+            function parentOf(node: Item) {
+                return typeof node === "number"
+                    ? node === 1
+                        ? null
+                        : 1
+                    : node.parent;
+            }
+            function isTag(node: Item | "root"): node is Item {
+                return node !== "root";
+            }
+            function findAll(
+                test: (node: Item) => boolean,
+                nodes: (Item | "root")[]
+            ): Item[] {
+                const result: Item[] = [];
+                for (const node of nodes) {
+                    if (isTag(node) && test(node)) result.push(node);
+                    result.push(...findAll(test, children(node)));
+                }
+                return result;
+            }
+            const adapter: Adapter<Item | "root", Item> = {
+                isTag,
+                existsOne: (test, elems) => findAll(test, elems).length > 0,
+                getName: (node) =>
+                    typeof node === "number" ? "div" : node.name,
+                getChildren: children,
+                getParent: parentOf,
+                getSiblings: (node) => {
+                    if (node === "root") return [node];
+                    const parent = parentOf(node);
+                    return parent === null ? [node] : children(parent);
+                },
+                getAttributeValue: (node, name) =>
+                    name === "id" && typeof node === "number"
+                        ? String(node)
+                        : undefined,
+                hasAttrib: () => false,
+                getText: () => "",
+                removeSubsets: (list) => list,
+                findAll,
+                findOne: (test, elems) => {
+                    const found = findAll(test, elems);
+                    return found.length > 0 ? found[0] : null;
+                },
+            };
+
+            expect(
+                CSSselect.selectAll("div:has(:scope > p ~ b ~ c)", "root", {
+                    adapter,
+                })
+            ).toStrictEqual([2]);
+        });
+
+        it("should match chained siblings when `WeakRef` is not available", () => {
+            const globals = global as unknown as Record<string, unknown>;
+            const hadWeakRef = "WeakRef" in globals;
+            const originalWeakRef = globals.WeakRef;
+            globals.WeakRef = undefined;
+            try {
+                const dom = parseDocument("<div><p></p><b></b><c></c></div>");
+                expect(
+                    CSSselect.selectAll("div:has(:scope > p ~ b ~ c)", dom)
+                ).toHaveLength(1);
+            } finally {
+                if (hadWeakRef) {
+                    globals.WeakRef = originalWeakRef;
+                } else {
+                    delete globals.WeakRef;
+                }
+            }
+        });
+
+        it("should read the whole context again when a compiled query is reused", () => {
+            const [a, b, p, d] = parseDocument(
+                "<a></a><b></b><p></p><div></div>"
+            ).children as Element[];
+            const context: Node[] = [d, d];
+            const query = CSSselect.compile(":scope ~ p ~ div", {}, context);
+
+            expect(query(d)).toBe(false);
+            context[1] = b;
+            expect(query(d)).toBe(true);
+            expect(a).toBeDefined();
+            expect(p).toBeDefined();
+        });
+
+        it("should read a single-element context again when a compiled query is reused", () => {
+            const [a, b, p, d] = parseDocument(
+                "<a></a><b></b><p></p><div></div>"
+            ).children as Element[];
+            const context: Node[] = [d];
+            const query = CSSselect.compile(":scope ~ p ~ div", {}, context);
+
+            expect(query(d)).toBe(false);
+            context[0] = b;
+            expect(query(d)).toBe(true);
+            context[0] = p;
+            expect(query(d)).toBe(false);
+            context[0] = a;
+            expect(query(d)).toBe(true);
+        });
+
+        it("should read the context through an alias again when a compiled query is reused", () => {
+            const [, b, , d] = parseDocument(
+                "<a></a><b></b><p></p><div></div>"
+            ).children as Element[];
+            const context: Node[] = [d];
+
+            CSSselect.aliases.anchor = ":scope";
+            try {
+                const query = CSSselect.compile(
+                    ":anchor ~ p ~ div",
+                    {},
+                    context
+                );
+
+                expect(query(d)).toBe(false);
+                context[0] = b;
+                expect(query(d)).toBe(true);
+            } finally {
+                delete CSSselect.aliases.anchor;
+            }
+        });
+
+        it("should skip caching sibling results if asked to", () => {
+            const [a, , div] = parseDocument("<a></a><p></p><div></div>")
+                .children as Element[];
+            const queries = [
+                CSSselect.compile("a ~ p ~ div", { cacheResults: false }),
+                CSSselect.compile(":is(a ~ p ~ div)", {
+                    cacheResults: false,
+                }),
+            ];
+
+            queries.forEach((query) => expect(query(div)).toBe(true));
+            a.name = "b";
+            // The changed tag name should be picked up.
+            queries.forEach((query) => expect(query(div)).toBe(false));
+        });
+
         it("should cache results by default", () => {
             const [dom] = parseDOM(
                 '<div id="foo"><p>bar</p></div>'
@@ -343,5 +678,42 @@ describe("API", () => {
             expect(selection).toHaveLength(1);
             expect(selection[0]).toBe(dom[dom.length - 1]);
         });
+    });
+});
+
+/**
+ * Checks whether any token of a selector can read the context.
+ *
+ * @param selector Selector to check.
+ * @returns Whether the selector can read the context.
+ */
+function canSelectorReadContext(selector: string): boolean {
+    return parse(selector).some((tokens) => tokens.some(canReadContext));
+}
+
+describe("canReadContext", () => {
+    it("should find `:scope`, also when nested or behind an alias", () => {
+        expect(canSelectorReadContext(":scope")).toBe(true);
+        expect(canSelectorReadContext("div:is(p, :not(:scope))")).toBe(true);
+
+        CSSselect.aliases.me = ":scope";
+        try {
+            expect(canSelectorReadContext(":me")).toBe(true);
+            expect(canSelectorReadContext("p:has(> :is(b, :me))")).toBe(true);
+        } finally {
+            delete CSSselect.aliases.me;
+        }
+    });
+
+    it("should not flag `:nth-child()` that cannot read the context", () => {
+        expect(canSelectorReadContext(":nth-child(2n)")).toBe(false);
+        expect(canSelectorReadContext(":nth-child(1 of p)")).toBe(false);
+        expect(canSelectorReadContext(":nth-of-type(1)")).toBe(false);
+    });
+
+    it("should not flag built-in aliases", () => {
+        expect(
+            canSelectorReadContext(":selected, :disabled, :link ~ :checked")
+        ).toBe(false);
     });
 });

@@ -8,6 +8,7 @@ import {
     ensureIsTag,
     PLACEHOLDER_ELEMENT,
 } from "./pseudo-selectors/subselects";
+import { aliases } from "./pseudo-selectors/aliases";
 import type { CompiledQuery, InternalOptions } from "./types";
 
 /**
@@ -41,6 +42,56 @@ function includesScopePseudo(t: InternalSelector): boolean {
         (t.name === "scope" ||
             (Array.isArray(t.data) &&
                 t.data.some((data) => data.some(includesScopePseudo))))
+    );
+}
+
+/**
+ * Check whether a token may read the query context: `:scope`, also when it
+ * is nested or hidden behind an alias.
+ *
+ * @param t Selector token under inspection.
+ */
+export function canReadContext(t: InternalSelector): boolean {
+    if (t.type !== "pseudo") return false;
+    if (t.name === "scope") return true;
+
+    if (Array.isArray(t.data)) {
+        return t.data.some((data) => data.some(canReadContext));
+    }
+
+    if (Object.prototype.hasOwnProperty.call(aliases, t.name)) {
+        try {
+            return parse(aliases[t.name]).some((data) =>
+                data.some(canReadContext)
+            );
+        } catch {
+            // Stay on the safe side; compiling the alias will fail anyway.
+            return true;
+        }
+    }
+
+    return false;
+}
+
+/**
+ * Check whether a token is expensive to test: `:has`, `:contains` and
+ * `:icontains`, or a subselect containing a traversal or another expensive
+ * token.
+ *
+ * @param t Selector token under inspection.
+ */
+function isExpensive(t: InternalSelector): boolean {
+    if (t.type !== "pseudo" || t.data == null) return false;
+
+    if (t.name === "has" || t.name === "contains" || t.name === "icontains") {
+        return true;
+    }
+
+    return (
+        Array.isArray(t.data) &&
+        t.data.some((data) =>
+            data.some((token) => isTraversal(token) || isExpensive(token))
+        )
     );
 }
 
@@ -136,19 +187,29 @@ function compileRules<Node, ElementNode extends Node>(
     options: InternalOptions<Node, ElementNode>,
     context?: Node[]
 ): CompiledQuery<ElementNode> {
-    return rules.reduce<CompiledQuery<ElementNode>>(
-        (previous, rule) =>
-            previous === falseFunc
-                ? falseFunc
-                : compileGeneralSelector(
-                      previous,
-                      rule,
-                      options,
-                      context,
-                      compileToken
-                  ),
-        options.rootFunc ?? trueFunc
-    );
+    let hasExpensiveSubselector = false;
+    let hasTraversal = false;
+    const isContextDependent = !!context && rules.some(canReadContext);
+
+    return rules.reduce<CompiledQuery<ElementNode>>((previous, rule) => {
+        if (previous === falseFunc) return falseFunc;
+
+        const next = compileGeneralSelector(
+            previous,
+            rule,
+            options,
+            context,
+            compileToken,
+            hasExpensiveSubselector,
+            hasTraversal,
+            isContextDependent
+        );
+
+        hasExpensiveSubselector ||= isExpensive(rule);
+        hasTraversal ||= isTraversal(rule);
+
+        return next;
+    }, options.rootFunc ?? trueFunc);
 }
 
 function reduceRules<Node, ElementNode extends Node>(
